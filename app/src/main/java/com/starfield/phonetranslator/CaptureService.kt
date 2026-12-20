@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
@@ -46,13 +47,6 @@ class CaptureService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        val notification = NotificationCompat.Builder(this, "capture_channel")
-            .setContentTitle("Starfield Translator")
-            .setContentText("جاري قراءة وترجمة قوائم اللعبة للشاشة...")
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .build()
-        startForeground(2, notification)
-
         val options = TranslatorOptions.Builder()
             .setSourceLanguage(TranslateLanguage.ENGLISH)
             .setTargetLanguage(TranslateLanguage.ARABIC)
@@ -61,6 +55,18 @@ class CaptureService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val notification = NotificationCompat.Builder(this, "capture_channel")
+            .setContentTitle("Starfield Translator")
+            .setContentText("جاري قراءة وترجمة قوائم اللعبة للشاشة...")
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .build()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(2, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        } else {
+            startForeground(2, notification)
+        }
+
         val resultCode = intent?.getIntExtra("RESULT_CODE", Activity.RESULT_CANCELED) ?: Activity.RESULT_CANCELED
         val data: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent?.getParcelableExtra("DATA", Intent::class.java)
@@ -71,19 +77,29 @@ class CaptureService : Service() {
         tvIp = intent?.getStringExtra("TV_IP") ?: ""
 
         if (resultCode == Activity.RESULT_OK && data != null && !isRunning) {
-            val projectionManager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            mediaProjection = projectionManager.getMediaProjection(resultCode, data)
-            setupVirtualDisplay()
-            isRunning = true
-            startCaptureLoop()
+            try {
+                val projectionManager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                mediaProjection = projectionManager.getMediaProjection(resultCode, data)
+                mediaProjection?.registerCallback(object : MediaProjection.Callback() {
+                    override fun onStop() {
+                        isRunning = false
+                        stopSelf()
+                    }
+                }, handler)
+                setupVirtualDisplay()
+                isRunning = true
+                startCaptureLoop()
+            } catch (_: Exception) {
+                stopSelf()
+            }
         }
         return START_NOT_STICKY
     }
 
     private fun setupVirtualDisplay() {
         val metrics = resources.displayMetrics
-        val width = metrics.widthPixels
-        val height = metrics.heightPixels
+        val width = (metrics.widthPixels / 2).coerceAtLeast(640)
+        val height = (metrics.heightPixels / 2).coerceAtLeast(360)
         val density = metrics.densityDpi
 
         imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
@@ -95,7 +111,7 @@ class CaptureService : Service() {
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             imageReader?.surface,
             null,
-            null
+            handler
         )
     }
 
