@@ -1,0 +1,205 @@
+package com.starfield.phonetranslator
+
+import android.app.Activity
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import androidx.core.app.NotificationCompat
+import com.google.android.gms.tasks.Tasks
+import com.google.mlkit.nl.translate.TranslateLanguage
+import com.google.mlkit.nl.translate.Translation
+import com.google.mlkit.nl.translate.Translator
+import com.google.mlkit.nl.translate.TranslatorOptions
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.OutputStreamWriter
+import java.net.InetSocketAddress
+import java.net.Socket
+import kotlin.concurrent.thread
+
+class CaptureService : Service() {
+
+    private var mediaProjection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
+    private var tvIp: String = ""
+    private var isRunning = false
+    private val handler = Handler(Looper.getMainLooper())
+    private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    private lateinit var translator: Translator
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+        val notification = NotificationCompat.Builder(this, "capture_channel")
+            .setContentTitle("Starfield Translator")
+            .setContentText("جاري قراءة وترجمة قوائم اللعبة للشاشة...")
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .build()
+        startForeground(2, notification)
+
+        val options = TranslatorOptions.Builder()
+            .setSourceLanguage(TranslateLanguage.ENGLISH)
+            .setTargetLanguage(TranslateLanguage.ARABIC)
+            .build()
+        translator = Translation.getClient(options)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val resultCode = intent?.getIntExtra("RESULT_CODE", Activity.RESULT_CANCELED) ?: Activity.RESULT_CANCELED
+        val data: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent?.getParcelableExtra("DATA", Intent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent?.getParcelableExtra("DATA")
+        }
+        tvIp = intent?.getStringExtra("TV_IP") ?: ""
+
+        if (resultCode == Activity.RESULT_OK && data != null && !isRunning) {
+            val projectionManager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            mediaProjection = projectionManager.getMediaProjection(resultCode, data)
+            setupVirtualDisplay()
+            isRunning = true
+            startCaptureLoop()
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun setupVirtualDisplay() {
+        val metrics = resources.displayMetrics
+        val width = metrics.widthPixels
+        val height = metrics.heightPixels
+        val density = metrics.densityDpi
+
+        imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        virtualDisplay = mediaProjection?.createVirtualDisplay(
+            "StarfieldCapture",
+            width,
+            height,
+            density,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            imageReader?.surface,
+            null,
+            null
+        )
+    }
+
+    private fun startCaptureLoop() {
+        thread {
+            while (isRunning) {
+                try {
+                    val image = imageReader?.acquireLatestImage()
+                    if (image != null) {
+                        val planes = image.planes
+                        val buffer = planes[0].buffer
+                        val pixelStride = planes[0].pixelStride
+                        val rowStride = planes[0].rowStride
+                        val rowPadding = rowStride - pixelStride * image.width
+
+                        val bitmap = Bitmap.createBitmap(
+                            image.width + rowPadding / pixelStride,
+                            image.height,
+                            Bitmap.Config.ARGB_8888
+                        )
+                        bitmap.copyPixelsFromBuffer(buffer)
+                        val croppedBitmap = Bitmap.createBitmap(bitmap, 0, 0, image.width, image.height)
+                        image.close()
+
+                        processFrame(croppedBitmap)
+                    }
+                    Thread.sleep(600)
+                } catch (_: Exception) {
+                    try { Thread.sleep(1000) } catch (_: Exception) {}
+                }
+            }
+        }
+    }
+
+    private fun processFrame(bitmap: Bitmap) {
+        try {
+            val inputImage = InputImage.fromBitmap(bitmap, 0)
+            val visionText = Tasks.await(recognizer.process(inputImage))
+            val jsonArray = JSONArray()
+            val imgWidth = bitmap.width.toFloat()
+            val imgHeight = bitmap.height.toFloat()
+
+            for (block in visionText.textBlocks) {
+                for (line in block.lines) {
+                    val rawText = line.text.trim()
+                    val box = line.boundingBox ?: continue
+                    if (rawText.length < 2) continue
+
+                    val translated = try {
+                        Tasks.await(translator.translate(rawText))
+                    } catch (_: Exception) {
+                        rawText
+                    }
+
+                    val item = JSONObject().apply {
+                        put("text", translated)
+                        put("x", (box.left / imgWidth).toDouble())
+                        put("y", (box.top / imgHeight).toDouble())
+                    }
+                    jsonArray.put(item)
+                }
+            }
+
+            if (tvIp.isNotEmpty()) {
+                sendToTv(jsonArray.toString())
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun sendToTv(payload: String) {
+        try {
+            val socket = Socket()
+            socket.connect(InetSocketAddress(tvIp, 8899), 800)
+            val writer = OutputStreamWriter(socket.getOutputStream(), "UTF-8")
+            writer.write(payload + "\n")
+            writer.flush()
+            socket.close()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                "capture_channel",
+                "Starfield Capture Service",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(channel)
+        }
+    }
+
+    override fun onDestroy() {
+        isRunning = false
+        try {
+            virtualDisplay?.release()
+            imageReader?.close()
+            mediaProjection?.stop()
+        } catch (_: Exception) {
+        }
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+}
