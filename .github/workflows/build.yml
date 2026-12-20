@@ -10,6 +10,10 @@ jobs:
         with:
           java-version: '17'
           distribution: 'temurin'
+      - name: Copy Translation Assets
+        run: |
+          mkdir -p app/src/main/assets
+          cp translate_en.txt app/src/main/assets/translate_en.txt
       - name: Fix Manifest
         run: |
           python3 -c '
