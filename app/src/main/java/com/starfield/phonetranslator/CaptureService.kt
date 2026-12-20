@@ -28,6 +28,8 @@ import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -43,10 +45,12 @@ class CaptureService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     private lateinit var translator: Translator
+    private val customDictionary = HashMap<String, String>()
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        loadStarfieldDictionary()
         val options = TranslatorOptions.Builder()
             .setSourceLanguage(TranslateLanguage.ENGLISH)
             .setTargetLanguage(TranslateLanguage.ARABIC)
@@ -54,10 +58,29 @@ class CaptureService : Service() {
         translator = Translation.getClient(options)
     }
 
+    private fun loadStarfieldDictionary() {
+        try {
+            val inputStream = assets.open("translate_en.txt")
+            val reader = BufferedReader(InputStreamReader(inputStream, "UTF-8"))
+            reader.forEachLine { line ->
+                val parts = line.split("\t")
+                if (parts.size >= 2) {
+                    val key = parts[0].trim().removePrefix("$").lowercase()
+                    val value = parts[1].trim()
+                    if (key.isNotEmpty() && value.isNotEmpty()) {
+                        customDictionary[key] = value
+                    }
+                }
+            }
+            reader.close()
+        } catch (_: Exception) {
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val notification = NotificationCompat.Builder(this, "capture_channel")
             .setContentTitle("Starfield Translator")
-            .setContentText("جاري قراءة وترجمة قوائم اللعبة للشاشة...")
+            .setContentText("تعريب Starfield نشط (قاموس التعريب + ترجمة الحوارات)")
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .build()
 
@@ -160,10 +183,19 @@ class CaptureService : Service() {
                     val box = line.boundingBox ?: continue
                     if (rawText.length < 2) continue
 
-                    val translated = try {
-                        Tasks.await(translator.translate(rawText))
-                    } catch (_: Exception) {
-                        rawText
+                    val lookupKey = rawText.lowercase()
+                    val dictMatch = customDictionary[lookupKey]
+
+                    val translated = when {
+                        dictMatch != null -> dictMatch
+                        rawText.split(" ").size >= 3 || (box.top / imgHeight) > 0.72f -> {
+                            try {
+                                Tasks.await(translator.translate(rawText))
+                            } catch (_: Exception) {
+                                continue
+                            }
+                        }
+                        else -> continue
                     }
 
                     val item = JSONObject().apply {
